@@ -1,0 +1,9 @@
+{
+  "funk_svd": {
+    "n_factors": 10,
+    "reg_all": 0.1,
+    "n_epochs": 20
+  },
+  "puresvd_k": 15,
+  "hybrid_alpha": 0.7
+}
