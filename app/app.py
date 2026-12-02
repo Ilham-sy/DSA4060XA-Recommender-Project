@@ -1,17 +1,23 @@
 """
-Streamlit prototype - Meal / Recipe Recommender (DSA 4060XA)
+MealMatch - Meal / Recipe Recommender (DSA 4060XA)
 
 Run from the project root:
     streamlit run app/app.py
 
-Three tabs:
-  1. Existing user  - pick a user, see their history and their Top-N with reasons
-  2. New user       - cold start: pick ingredients/tags you like, get recommendations
-  3. Model results  - the test-set comparison table from notebook 06
+Pages (see the top navigation bar):
+  Research        - the offline evaluation report, read straight from results/ and images/
+  Profile         - pick a demo user or build a cold-start taste profile
+  For you         - Top-N recommendations for the chosen profile (existing user or cold start)
+  Explore recipes - search + filter the catalogue, view a recipe and similar ones
+  Saved           - recipes saved with the heart button
 """
+import html
+import inspect
 import json
 import os
+import re
 import sys
+from collections import Counter
 
 import numpy as np
 import pandas as pd
@@ -19,11 +25,17 @@ import streamlit as st
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
-from recommender import (ContentBasedRecommender, HybridRecommender, PopularityRecommender,  # noqa: E402
-                         PureSVDRecommender, because_you_liked, build_tfidf, diet_mask,
-                         load_clean, LIKE_THRESHOLD)
+from recommender import (ContentBasedRecommender, GENERIC_TAGS, HybridRecommender,  # noqa: E402
+                         LIKE_THRESHOLD, PopularityRecommender, PureSVDRecommender,
+                         because_you_liked, build_tfidf, clean_data, diet_mask, load_clean,
+                         sparsity, temporal_split)
 
-st.set_page_config(page_title="Recipe Recommender", page_icon="🍲", layout="wide")
+st.set_page_config(page_title="MealMatch", page_icon="🍲", layout="wide")
+
+DIET_OPTS = ["vegetarian", "vegan", "gluten-free", "low-carb", "low-fat", "healthy", "kosher"]
+NAV_ITEMS = [("research", "Research"), ("profile", "Profile"), ("foryou", "For you"),
+             ("explore", "Explore recipes"), ("saved", "Saved")]
+EXTRA_SKIP_TAGS = {"for-1-or-2", "for-large-groups", "north-american", "american"}
 
 
 # ---------------------------------------------------------------------------
@@ -35,7 +47,7 @@ def load_everything():
     params_path = os.path.join(ROOT, "results", "best_params.json")
     best = json.load(open(params_path)) if os.path.exists(params_path) else {"puresvd_k": 10, "hybrid_alpha": 0.7}
     # The demo uses ALL cleaned ratings (train + val + test): in a live system we
-    # would use everything we know about the user.
+    # would use everything we know about the user. This never touches results/.
     items = rec["recipe_id"].values
     X, vec = build_tfidf(rec)
     pop = PopularityRecommender().fit(df, items)
@@ -50,119 +62,835 @@ def load_everything():
 df, rec, models, cb, best = load_everything()
 name_of = rec.set_index("recipe_id")["name"]
 rec_idx = rec.set_index("recipe_id")
+pop_model = models["Popularity (baseline)"]
+pop_series = pd.Series(pop_model.pop_score, index=pop_model.item_ids)
 
-# ---------------------------------------------------------------------------
-# Sidebar: filters (hard constraints, applied before ranking)
-# ---------------------------------------------------------------------------
-st.sidebar.header("Preferences & filters")
-st.sidebar.caption("These are hard rules: recipes that break them are never shown.")
-exclude = st.sidebar.text_input("Exclude ingredients (comma separated)", placeholder="e.g. nut, pork, milk")
-diet_opts = ["vegetarian", "vegan", "gluten-free", "low-carb", "low-fat", "healthy", "kosher"]
-need_tags = st.sidebar.multiselect("Must be", diet_opts)
-max_min = st.sidebar.slider("Max cooking time (minutes)", 10, 240, 240, step=10)
-k = st.sidebar.slider("How many recommendations", 5, 10, 10)
-mask = diet_mask(rec, exclude_ingredients=[e for e in exclude.split(",") if e.strip()],
-                 require_tags=need_tags, max_minutes=None if max_min == 240 else max_min)
-st.sidebar.metric("Recipes that pass the filters", f"{mask.sum():,} / {len(rec):,}")
-st.sidebar.warning("Allergy filters use ingredient names only. Always read the full recipe. "
-                   "Hidden allergens (e.g. in sauces) may not be listed.", icon="⚠️")
+_defaults_ing = ["chicken", "garlic", "lemon"]
+_common_ing = [i for i, _ in Counter(i for l in rec.ingredients for i in l).most_common(400)]
+COMMON_INGREDIENTS = _defaults_ing + [i for i in _common_ing if i not in _defaults_ing]
+COMMON_TAGS = ["italian", "mexican", "asian", "indian", "chicken", "beef", "seafood", "pasta",
+               "vegetables", "desserts", "breakfast", "soups-stews", "baking", "healthy",
+               "comfort-food", "spicy", "one-dish-meal", "crock-pot-slow-cooker"]
 
 
-def recipe_card(rank, rid, reason):
-    r = rec_idx.loc[rid]
-    with st.container(border=True):
-        c1, c2 = st.columns([4, 1])
-        c1.markdown(f"**{rank}. {r['name'].title()}**")
-        c2.caption(f"⏱ {int(r['minutes'])} min · {int(r['n_ingredients'])} ingredients")
-        st.caption(f"💡 {reason}")
-        with st.expander("Ingredients"):
-            st.write(", ".join(r["ingredients"]))
-
-
-tab1, tab2, tab3 = st.tabs(["👤 Existing user", "✨ New user (cold start)", "📊 Model results"])
-
-# ---------------------------------------------------------------------------
-# Tab 1: existing user
-# ---------------------------------------------------------------------------
-with tab1:
-    st.subheader("Recommendations for an existing Food.com user")
+def example_users():
     counts = df.groupby("user_id").size()
     act = counts.sort_values()
     examples = [int((act - v).abs().idxmin()) for v in act.quantile([0.1, 0.3, 0.5, 0.8, 0.98]).values]
-    col_a, col_b = st.columns([1, 1])
-    user = col_a.selectbox("Choose a user (5 example users first)",
-                           examples + [u for u in counts.index if u not in examples],
-                           format_func=lambda u: f"{u}  ({counts[u]} ratings)")
-    model_name = col_b.selectbox("Model", list(models.keys()))
-    model = models[model_name]
+    return examples, counts
 
-    hist = df[df.user_id == user].sort_values("date", ascending=False)
-    left, right = st.columns([1, 2])
-    with left:
-        st.markdown("**Recently rated**")
-        show = hist.head(10).assign(recipe=lambda d: d.recipe_id.map(name_of))[["recipe", "rating"]]
-        st.dataframe(show, hide_index=True, width="stretch")
-        liked = hist[hist.rating >= LIKE_THRESHOLD]
-        st.caption(f"{len(hist)} ratings · {len(liked)} liked (4-5 stars)")
-        prof = cb.profiles[cb.user_index[user]].toarray().ravel()
-        top_feats = [cb.vocab[t].split("_", 1)[1].replace("_", " ") for t in np.argsort(-prof)[:8]]
-        st.markdown("**Taste profile (top ingredients & tags)**")
-        st.write(" · ".join(top_feats))
-    with right:
-        st.markdown(f"**Top {k} by {model_name}**")
-        if mask.sum() < k:
-            st.error("Too few recipes pass the filters. Relax them in the sidebar.")
-        else:
-            ids, _ = model.recommend(user, k=k, allowed_mask=mask)
-            for i, rid in enumerate(ids, 1):
-                reason = ("Popular with many users" if model_name.startswith("Popularity")
-                          else because_you_liked(cb, rec, user, rid))
-                recipe_card(i, rid, reason)
+
+EXAMPLE_USERS, USER_COUNTS = example_users()
+
+for _k, _v in {"page": "research", "saved": set(), "user_mode": "existing",
+               "current_user": EXAMPLE_USERS[0], "viewing_recipe": None,
+               "research_section": 0}.items():
+    if _k not in st.session_state:
+        st.session_state[_k] = _v
+
 
 # ---------------------------------------------------------------------------
-# Tab 2: new user (cold start)
+# Look & feel
 # ---------------------------------------------------------------------------
-with tab2:
-    st.subheader("New here? Tell us what you like")
-    st.caption("A new user has no ratings, so collaborative models cannot help. "
-               "We build a taste profile from your choices (content-based) and blend in popularity.")
-    from collections import Counter
-    defaults = ["chicken", "garlic", "lemon"]
-    common_ings = [i for i, _ in Counter(i for l in rec.ingredients for i in l).most_common(400)]
-    common_ings = defaults + [i for i in common_ings if i not in defaults]
-    common_tags = ["italian", "mexican", "asian", "indian", "chicken", "beef", "seafood", "pasta",
-                   "vegetables", "desserts", "breakfast", "soups-stews", "baking", "healthy",
-                   "comfort-food", "spicy", "one-dish-meal", "crock-pot-slow-cooker"]
-    c1, c2 = st.columns(2)
-    picks_i = c1.multiselect("Ingredients you enjoy", common_ings, default=defaults)
-    picks_t = c2.multiselect("Styles you enjoy", common_tags, default=["healthy"])
-    w_pop = st.slider("Blend in popularity (0 = only your choices, 1 = only popular)", 0.0, 1.0, 0.2, 0.1)
-    if st.button("Recommend", type="primary"):
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@500;700&display=swap');
+
+html, body, [data-testid="stAppViewContainer"], [data-testid="stSidebar"],
+button, input, textarea, select, [data-testid="stMarkdownContainer"] {
+    font-family: 'DM Sans', sans-serif;
+}
+
+#MainMenu, [data-testid="stHeader"], footer { visibility: hidden; height: 0; }
+[data-testid="stAppViewContainer"] { background-color: #FBF7F1; }
+[data-testid="stSidebar"] { background-color: #FFFFFF; border-right: 1px solid #E8DFD3; }
+.block-container { padding-top: 1.2rem; max-width: 1200px; }
+
+/* ---- Top navigation bar ---- */
+.st-key-topnav { background-color: #B4471B; padding: 0.7rem 1.2rem 0.3rem 1.2rem;
+    border-radius: 14px; margin-bottom: 1.4rem; }
+.st-key-topnav [data-testid="stBaseButton-primary"],
+.st-key-topnav [data-testid="stBaseButton-secondary"],
+.st-key-topnav [data-testid="stBaseButton-tertiary"] {
+    background: transparent !important; border: none !important; box-shadow: none !important;
+    padding: 0.3rem 0.3rem !important; margin-top: 0.25rem;
+}
+.st-key-topnav [data-testid="stBaseButton-primary"] p {
+    color: #FFFFFF !important; font-weight: 700 !important;
+    text-decoration: underline; text-decoration-color: #E8955C; text-decoration-thickness: 3px;
+}
+.st-key-topnav [data-testid="stBaseButton-tertiary"] p,
+.st-key-topnav [data-testid="stBaseButton-secondary"] p {
+    color: #F0DED0 !important; font-weight: 500 !important; text-decoration: none !important;
+}
+.mm-brand { display: flex; align-items: center; gap: 0.55rem; padding: 0.4rem 0 0.6rem 0; }
+.mm-logo { background: #FFFFFF; color: #B4471B; font-weight: 700; border-radius: 9px;
+    width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 1.05rem; }
+.mm-brand-text { color: #FFFFFF; font-weight: 700; font-size: 1.2rem; letter-spacing: 0.01em; }
+
+/* ---- Cards ---- */
+[data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px !important;
+    border: 1px solid #E8DFD3 !important; background: #FFFFFF; }
+.mm-card-head { display: flex; align-items: flex-start; gap: 0.55rem; margin-bottom: 0.25rem; }
+.mm-card-emoji { font-size: 1.7rem; line-height: 1.3; }
+.mm-card-title { font-weight: 700; color: #2A1F1A; font-size: 1.0rem; line-height: 1.3; }
+.mm-rank { color: #6B7280; font-weight: 600; margin-right: 0.35rem;
+    font-family: 'JetBrains Mono', monospace; }
+.mm-pills { margin: 0.45rem 0 0.3rem 0; }
+.mm-pill { display: inline-block; background: #F2EAE0; color: #B4471B; border-radius: 999px;
+    padding: 0.14rem 0.6rem; margin: 0.12rem 0.25rem 0.12rem 0; font-size: 0.76rem; font-weight: 500; }
+.mm-nutrition { color: #6B7280; font-size: 0.8rem; margin-bottom: 0.4rem; }
+.mm-reason { background: #F2EAE0; border: 1px solid #E3D2BD; color: #B4471B; border-radius: 10px;
+    padding: 0.45rem 0.7rem; font-size: 0.83rem; margin-bottom: 0.5rem; }
+
+/* ---- Research page ---- */
+.mm-section-num { font-family: 'JetBrains Mono', monospace; color: #8A5A2E; font-weight: 700;
+    font-size: 0.95rem; }
+.mm-section-title { font-size: 1.35rem; font-weight: 700; color: #2A1F1A; margin-left: 0.5rem; }
+.mm-stat-num { font-size: 2.9rem; font-weight: 700; color: #B4471B; line-height: 1.15;
+    white-space: nowrap; }
+.mm-stat-label { font-weight: 700; color: #2A1F1A; font-size: 0.95rem; }
+.mm-stat-note { color: #6B7280; font-size: 0.78rem; }
+.mm-contents-label { color: #6B7280; font-size: 0.72rem; font-weight: 700;
+    letter-spacing: 0.08em; margin-bottom: 0.4rem; }
+</style>
+""", unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+EMOJI_RULES = [
+    ({"soups-stews"}, "🍲"),
+    ({"desserts", "cakes", "cookies-and-brownies", "pies-and-tarts"}, "🍰"),
+    ({"chicken"}, "🍗"),
+    ({"beef"}, "🥩"),
+    ({"seafood", "fish"}, "🐟"),
+    ({"salads", "vegetables"}, "🥗"),
+    ({"pasta"}, "🍝"),
+    ({"breakfast"}, "🍳"),
+    ({"mexican"}, "🌮"),
+    ({"indian", "asian"}, "🍛"),
+]
+
+APOSTROPHE_S = re.compile(r"(\w) [Ss]\b")
+QUOTED_NAME = re.compile(r"'([^']+)'")
+
+
+def display_name(name):
+    """Title-case a recipe/user name, restoring the apostrophe-s that Food.com
+    strips out (e.g. "kittencal s italian" -> "Kittencal's Italian")."""
+    return APOSTROPHE_S.sub(r"\1's", str(name).title())
+
+
+def fix_reason_names(reason):
+    """Apply display_name() to any 'quoted recipe name' inside a reason string,
+    without needing to change because_you_liked() itself."""
+    return QUOTED_NAME.sub(lambda m: f"'{display_name(m.group(1))}'", reason)
+
+
+def emoji_for(tags):
+    tagset = set(tags)
+    for keys, emo in EMOJI_RULES:
+        if tagset & keys:
+            return emo
+    return "🍽️"
+
+
+def meaningful_tags(tags, n=3):
+    out = []
+    for t in tags:
+        if t in GENERIC_TAGS or t in EXTRA_SKIP_TAGS or t.endswith("-ingredients-or-less"):
+            continue
+        out.append(t.replace("-", " ").title())
+        if len(out) == n:
+            break
+    return out
+
+
+def nutrition_line(r):
+    return (f"{int(round(r['calories']))} kcal &middot; Protein {int(round(r['protein_pdv']))}% DV "
+            f"&middot; Sugar {int(round(r['sugar_pdv']))}% DV &middot; Fat {int(round(r['total_fat_pdv']))}% DV")
+
+
+def pill(text):
+    return f'<span class="mm-pill">{html.escape(text)}</span>'
+
+
+def card_html(r, rank=None, reason=None):
+    emoji = emoji_for(r["tags"])
+    badge = f'<span class="mm-rank">#{rank}</span>' if rank else ""
+    pills = [pill(f"⏱ {int(r['minutes'])} min"), pill(f"🧂 {int(r['n_ingredients'])} ingredients")]
+    pills += [pill(t) for t in meaningful_tags(r["tags"])]
+    reason_html = f'<div class="mm-reason">💡 {html.escape(reason)}</div>' if reason else ""
+    return (f'<div class="mm-card-head"><div class="mm-card-emoji">{emoji}</div>'
+            f'<div class="mm-card-title">{badge}{html.escape(display_name(r["name"]))}</div></div>'
+            f'<div class="mm-pills">{"".join(pills)}</div>'
+            f'<div class="mm-nutrition">{nutrition_line(r)}</div>{reason_html}')
+
+
+def recipe_card(rid, context, rank=None, reason=None, show_view=False, compact=False):
+    r = rec_idx.loc[rid]
+    with st.container(border=True):
+        st.markdown(card_html(r, rank, reason), unsafe_allow_html=True)
+        if compact:
+            return
+        with st.expander("Ingredients", key=f"ing_{context}_{rid}"):
+            st.write(", ".join(r["ingredients"]))
+        saved = rid in st.session_state.saved
+        label = "✕ Remove" if saved else "♡ Save"
+        cols = st.columns(2) if show_view else st.columns(1)
+        if cols[0].button(label, key=f"save_{context}_{rid}", width="stretch"):
+            if saved:
+                st.session_state.saved.discard(rid)
+            else:
+                st.session_state.saved.add(rid)
+            st.rerun()
+        if show_view:
+            if cols[1].button("View", key=f"view_{context}_{rid}", width="stretch"):
+                st.session_state.viewing_recipe = rid
+                st.rerun()
+
+
+def render_topnav():
+    with st.container(key="topnav"):
+        left, right = st.columns([2, 5])
+        with left:
+            st.markdown('<div class="mm-brand"><span class="mm-logo">M</span>'
+                        '<span class="mm-brand-text">MealMatch</span></div>', unsafe_allow_html=True)
+        with right:
+            cols = st.columns(len(NAV_ITEMS))
+            for col, (key, label) in zip(cols, NAV_ITEMS):
+                active = st.session_state.page == key
+                if col.button(label, key=f"nav_{key}", type="primary" if active else "tertiary",
+                              width="stretch"):
+                    st.session_state.page = key
+                    st.session_state.viewing_recipe = None
+                    st.rerun()
+
+
+def filters_sidebar(show_k=False, show_model=False):
+    st.sidebar.markdown("### Filters")
+    exclude = st.sidebar.text_input("Avoid ingredients (comma separated)", key="flt_exclude",
+                                    placeholder="e.g. nut, pork, milk")
+    diet = st.sidebar.multiselect("Diet tags", DIET_OPTS, key="flt_diet")
+    max_min = st.sidebar.slider("Max cooking time (minutes) — 240 = no limit", 10, 240, 240,
+                                step=10, key="flt_time")
+    if max_min == 240:
+        st.sidebar.caption("No limit")
+    model_name, k = None, 10
+    if show_model:
+        model_name = st.sidebar.selectbox("Model", list(models.keys()), key="foryou_model")
+    if show_k:
+        k = st.sidebar.slider("Number of recommendations", 5, 10, 10, key="foryou_k")
+    mask = diet_mask(rec, exclude_ingredients=[e for e in exclude.split(",") if e.strip()],
+                     require_tags=diet, max_minutes=None if max_min == 240 else max_min)
+    st.sidebar.caption(f"{mask.sum():,} / {len(rec):,} recipes pass the filters")
+    st.sidebar.warning("Allergy filters use ingredient names only. Always read the full recipe. "
+                       "Hidden allergens (e.g. in sauces) may not be listed.", icon="⚠️")
+    return mask, model_name, k
+
+
+def compute_recommendations(k, mask=None, model_name=None):
+    """Shared scoring logic for For You and the Profile preview. Returns a list
+    of (recipe_id, reason) tuples, or None if too few recipes pass the filters."""
+    if mask is None:
+        mask = np.ones(len(rec), dtype=bool)
+    if mask.sum() < k:
+        return None
+    if st.session_state.user_mode == "new":
+        picks_i = st.session_state.get("cold_ings", [])
+        picks_t = st.session_state.get("cold_tags", [])
+        if not picks_i and not picks_t:
+            return []
         p = cb.profile_from_text(picks_i, picks_t)
-        sim = cb.X @ p
-        pop_s = models["Popularity (baseline)"].pop_score
+        sim = np.asarray(cb.X @ p).ravel()
+        pop_s = pop_model.pop_score
+        w_pop = 0.2
         score = (1 - w_pop) * sim / (sim.max() + 1e-9) + w_pop * pop_s / pop_s.max()
         score[~mask] = -np.inf
         top = np.argsort(-score)[:k]
         chosen = {"ing_" + i.replace(" ", "_") for i in picks_i} | {"tag_" + t for t in picks_t}
-        for i, idx in enumerate(top, 1):
-            rid = rec.recipe_id.iloc[idx]
+        out = []
+        for idx in top:
+            rid = rec["recipe_id"].iloc[idx]
             row = cb.X[idx]
             matched = [cb.vocab[j].split("_", 1)[1].replace("_", " ") for j in row.indices if cb.vocab[j] in chosen]
-            recipe_card(i, rid, "Matches your picks: " + (", ".join(matched) if matched else "popular choice"))
+            reason = "Matches your picks: " + (", ".join(matched) if matched else "popular choice")
+            out.append((rid, reason))
+        return out
+    else:
+        user = st.session_state.current_user
+        model = models[model_name or "Hybrid (final model)"]
+        ids, _ = model.recommend(user, k=k, allowed_mask=mask)
+        out = []
+        for rid in ids:
+            if (model_name or "").startswith("Popularity"):
+                reason = "Popular with many users"
+            else:
+                reason = fix_reason_names(because_you_liked(cb, rec, user, rid))
+            out.append((rid, reason))
+        return out
+
+
+def profile_summary():
+    if st.session_state.user_mode == "new":
+        i = ", ".join(st.session_state.get("cold_ings", [])) or "no ingredients picked"
+        t = ", ".join(st.session_state.get("cold_tags", [])) or "no styles picked"
+        return f"For: new user · {i} · {t}"
+    user = st.session_state.current_user
+    return f"For: user {user} ({USER_COUNTS.get(user, 0)} ratings)"
+
 
 # ---------------------------------------------------------------------------
-# Tab 3: results
+# Explore recipes
 # ---------------------------------------------------------------------------
-with tab3:
-    st.subheader("How the models compare (test set, newest 20% of each user's ratings)")
-    path = os.path.join(ROOT, "results", "test_results.csv")
-    if os.path.exists(path):
-        t = pd.read_csv(path).set_index("Model")
-        st.dataframe(t.style.format("{:.4f}"), width="stretch")
-        st.caption("Ranking metrics @10: higher is better. Coverage/Novelty/Diversity: higher = wider, less obvious lists. "
-                   "Avg popularity (ARP): lower = less popularity bias.")
-    img = os.path.join(ROOT, "images", "06_tradeoff.png")
-    if os.path.exists(img):
-        st.image(img, caption="Accuracy vs coverage trade-off")
-    st.json(best)
+def render_recipe_detail(rid):
+    if st.button("← Back to results", key="back_explore"):
+        st.session_state.viewing_recipe = None
+        st.rerun()
+    r = rec_idx.loc[rid]
+    with st.container(border=True):
+        st.markdown(card_html(r), unsafe_allow_html=True)
+        st.markdown(f"**Ingredients:** {html.escape(', '.join(r['ingredients']))}")
+        if r["description"]:
+            st.caption(r["description"])
+        saved = rid in st.session_state.saved
+        label = "✕ Remove from saved" if saved else "♡ Save recipe"
+        if st.button(label, key=f"save_detail_{rid}"):
+            st.session_state.saved.symmetric_difference_update({rid})
+            st.rerun()
+
+    st.markdown("### Similar recipes")
+    i = cb.item_index[rid]
+    sims = (cb.X[i] @ cb.X.T).toarray().ravel()
+    sims[i] = -1
+    top = np.argsort(-sims)[:5]
+    cols = st.columns(3)
+    for pos, idx in enumerate(top):
+        sim_rid = cb.item_ids[idx]
+        with cols[pos % 3]:
+            recipe_card(sim_rid, context="similar", show_view=True)
+
+
+def page_explore():
+    mask, _, _ = filters_sidebar()
+    if st.session_state.viewing_recipe is not None:
+        render_recipe_detail(st.session_state.viewing_recipe)
+        return
+
+    st.markdown("## Explore recipes")
+    search = st.text_input("Search recipes", key="explore_search", placeholder="e.g. lasagna, chicken, pasta")
+    pool = rec[mask].copy()
+    if search.strip():
+        q = search.strip().lower()
+        pool = pool[pool["name"].str.lower().str.contains(q, regex=False)]
+    st.caption(f"{len(pool):,} recipes match")
+    pool["_pop"] = pool["recipe_id"].map(pop_series)
+    pool = pool.sort_values("_pop", ascending=False).head(60)
+    if pool.empty:
+        st.info("No recipes match your search and filters. Try relaxing them.")
+        return
+    cols = st.columns(3)
+    for i, (_, r) in enumerate(pool.iterrows()):
+        with cols[i % 3]:
+            recipe_card(r["recipe_id"], context="explore", show_view=True)
+
+
+# ---------------------------------------------------------------------------
+# Profile
+# ---------------------------------------------------------------------------
+def page_profile():
+    sel = st.session_state.user_mode
+    st.markdown(f"""
+    <style>
+    .st-key-card_existing {{ border: 2px solid {"#B4471B" if sel == "existing" else "#E8DFD3"} !important;
+        background: {"#F7E3D3" if sel == "existing" else "#FFFFFF"} !important; }}
+    .st-key-card_new {{ border: 2px solid {"#B4471B" if sel == "new" else "#E8DFD3"} !important;
+        background: {"#F7E3D3" if sel == "new" else "#FFFFFF"} !important; }}
+    .st-key-card_existing button, .st-key-card_new button {{
+        background: transparent !important; border: none !important; box-shadow: none !important;
+        width: 100%; text-align: left !important; justify-content: flex-start !important;
+        font-size: 1.1rem !important; }}
+    </style>
+    """, unsafe_allow_html=True)
+
+    st.markdown("## Profile")
+    c1, c2 = st.columns(2)
+    with c1:
+        with st.container(key="card_existing", border=True):
+            if st.button("👤 Existing user", key="pick_existing", width="stretch"):
+                st.session_state.user_mode = "existing"
+                st.rerun()
+            st.caption("See recommendations from a Food.com user's rating history.")
+    with c2:
+        with st.container(key="card_new", border=True):
+            if st.button("✨ I'm new here", key="pick_new", width="stretch"):
+                st.session_state.user_mode = "new"
+                st.rerun()
+            st.caption("No ratings yet? Pick ingredients you like.")
+
+    st.markdown("---")
+
+    if st.session_state.user_mode == "existing":
+        all_users = EXAMPLE_USERS + [u for u in USER_COUNTS.index if u not in EXAMPLE_USERS]
+        user = st.selectbox("Choose a demo user (5 example users first)", all_users, key="profile_user",
+                            format_func=lambda u: f"User {u}  ·  {USER_COUNTS[u]} ratings")
+        st.session_state.current_user = user
+
+        hist = df[df.user_id == user].sort_values("date", ascending=False)
+        liked = hist[hist.rating >= LIKE_THRESHOLD]
+        st.caption(f"{len(hist)} ratings &middot; {len(liked)} liked (4-5 stars)")
+
+        st.markdown("#### Recently rated")
+        for _, row in hist.head(10).iterrows():
+            stars = "★" * int(row.rating) + "☆" * (5 - int(row.rating))
+            st.markdown(f"- {display_name(name_of.get(row.recipe_id, 'Unknown'))} — {stars}")
+
+        prof = cb.profiles[cb.user_index[user]].toarray().ravel()
+        top_feats = [cb.vocab[t].split("_", 1)[1].replace("_", " ") for t in np.argsort(-prof)[:8]]
+        st.markdown("#### Taste profile (top ingredients & tags)")
+        st.markdown(" ".join(pill(t) for t in top_feats), unsafe_allow_html=True)
+    else:
+        st.caption("A new user has no ratings yet, so we build a taste profile from what you tell us. "
+                   "Collaborative models cannot help here - we blend content with popularity instead.")
+        c1, c2 = st.columns(2)
+        c1.multiselect("Ingredients you enjoy", COMMON_INGREDIENTS, default=["chicken", "garlic", "lemon"],
+                       key="cold_ings")
+        c2.multiselect("Styles you enjoy", COMMON_TAGS, default=["healthy"], key="cold_tags")
+
+    st.markdown("---")
+    if st.button("See my recommendations →", key="profile_see_recs", type="primary"):
+        st.session_state.page = "foryou"
+        st.rerun()
+
+    st.markdown("#### A taste of your recommendations")
+    preview = compute_recommendations(3, model_name="Hybrid (final model)")
+    if not preview:
+        st.caption("Pick a user, or some ingredients/styles, to see a preview here.")
+    else:
+        cols = st.columns(3)
+        for i, (rid, reason) in enumerate(preview):
+            with cols[i % 3]:
+                recipe_card(rid, context="profile_preview", rank=i + 1, reason=reason, compact=True)
+
+
+# ---------------------------------------------------------------------------
+# For you
+# ---------------------------------------------------------------------------
+def page_foryou():
+    is_existing = st.session_state.user_mode == "existing"
+    mask, model_name, k = filters_sidebar(show_k=True, show_model=is_existing)
+    st.markdown("## For you")
+
+    top_row = st.columns([4, 1])
+    top_row[0].caption(profile_summary())
+    if top_row[1].button("Change profile", key="foryou_change_profile"):
+        st.session_state.page = "profile"
+        st.rerun()
+
+    if not is_existing:
+        st.markdown('<span class="mm-pill" style="background:#F7E3D3; color:#B4471B;">'
+                    'Cold start: content + popularity</span>', unsafe_allow_html=True)
+        picks_i = st.session_state.get("cold_ings", [])
+        picks_t = st.session_state.get("cold_tags", [])
+        if not picks_i and not picks_t:
+            st.warning("Pick some ingredients or styles on the **Profile** page first.")
+            return
+        recs_list = compute_recommendations(k, mask)
+        if recs_list is None:
+            st.error("Too few recipes pass the filters. Relax them in the sidebar.")
+            return
+        cols = st.columns(3)
+        for i, (rid, reason) in enumerate(recs_list):
+            with cols[i % 3]:
+                recipe_card(rid, context="foryou_new", rank=i + 1, reason=reason)
+    else:
+        st.caption(f"Top {k} using **{model_name}**")
+        recs_list = compute_recommendations(k, mask, model_name)
+        if recs_list is None:
+            st.error("Too few recipes pass the filters. Relax them in the sidebar.")
+            return
+        cols = st.columns(3)
+        for i, (rid, reason) in enumerate(recs_list):
+            with cols[i % 3]:
+                recipe_card(rid, context="foryou_existing", rank=i + 1, reason=reason)
+
+
+# ---------------------------------------------------------------------------
+# Saved
+# ---------------------------------------------------------------------------
+def page_saved():
+    st.markdown("## Saved recipes")
+    if not st.session_state.saved:
+        st.info("Nothing saved yet. Use the ♡ Save button on any recipe card.")
+        return
+    st.caption(f"{len(st.session_state.saved)} saved")
+    cols = st.columns(3)
+    for i, rid in enumerate(sorted(st.session_state.saved)):
+        with cols[i % 3]:
+            recipe_card(rid, context="saved")
+
+
+# ---------------------------------------------------------------------------
+# Research report - reads only results/ and images/, never recomputes
+# ---------------------------------------------------------------------------
+def img_path(name):
+    return os.path.join(ROOT, "images", name)
+
+
+def sec_overview():
+    st.markdown("**Goal:** for each Food.com user, recommend 10 recipes they have not tried "
+               "yet and are likely to enjoy, using their past ratings and the recipes' "
+               "ingredients and tags.")
+    st.markdown(f"""
+| Concept | Definition |
+|---|---|
+| User | A Food.com member who rated recipes |
+| Item | A recipe, with ingredients, tags, cooking time and nutrition |
+| Interaction | A 1-5 star rating with a date |
+| "Liked" | rating >= {LIKE_THRESHOLD} |
+""")
+
+
+def sec_preparation():
+    min_user = inspect.signature(clean_data).parameters["min_user"].default
+    min_item = inspect.signature(clean_data).parameters["min_item"].default
+    test_frac = inspect.signature(temporal_split).parameters["test_frac"].default
+    val_frac = inspect.signature(temporal_split).parameters["val_frac"].default
+    train_frac = 1 - test_frac - val_frac
+    st.markdown(f"""
+| Step | What | Why |
+|---|---|---|
+| 1 | Remove rating = 0 | A 0 means "review without stars" - not a preference signal |
+| 2 | Drop duplicate (user, recipe) pairs | Keep the latest rating only |
+| 3 | Match recipes to metadata | Keep only interactions whose recipe has metadata |
+| 4 | {min_user}-core filter | Keep users and recipes with at least {min_user} ratings each, repeated until stable |
+""")
+    if os.path.exists(img_path("02_cleaning_funnel.png")):
+        st.image(img_path("02_cleaning_funnel.png"), caption="Rows remaining after each cleaning step")
+    st.markdown(f"Each user's ratings were then split **by time**: oldest **{train_frac:.0%}** to "
+               f"train, next **{val_frac:.0%}** to validation, newest **{test_frac:.0%}** to test - "
+               f"so every evaluation predicts a user's future from their own past, and every user "
+               f"appears in all three parts.")
+
+
+def sec_eda():
+    eda_images = [
+        ("02_rating_distribution_clean.png", "Ratings are heavily skewed towards 4-5 stars."),
+        ("02_user_activity.png", "A small share of users account for a large share of ratings."),
+        ("02_long_tail.png", "Recipe popularity has a long tail - most recipes are rated rarely."),
+        ("02_popularity_vs_rating.png", "Popularity and average rating are only weakly related."),
+        ("02_top_ingredients_tags.png", "Common ingredients and tags used to build recipe features."),
+    ]
+    cols = st.columns(2)
+    for i, (fname, caption) in enumerate(eda_images):
+        p = img_path(fname)
+        if os.path.exists(p):
+            with cols[i % 2]:
+                st.image(p, caption=caption)
+
+
+def sec_models():
+    fk = best.get("funk_svd", {})
+    model_cards = [
+        ("Popularity", "Recommends whatever the most users rated 4-5 stars.",
+         "Every user gets the same list. The baseline every other model must beat."),
+        ("Content-based", "Builds a taste profile from the ingredients and tags of recipes "
+         "a user rated highly.", "Ranks unseen recipes by cosine similarity to that profile."),
+        ("Funk-SVD", f"Learns {fk.get('n_factors', '?')} hidden taste factors per user/recipe "
+         f"to predict star ratings directly ({fk.get('n_epochs', '?')} training epochs).",
+         "Good at predicting stars, poor at ranking - almost every rating is 4 or 5."),
+        (f"PureSVD (k={best['puresvd_k']})", "Factorises the 0/1 'did this user rate this "
+         "recipe?' matrix instead of star values.",
+         "Ranks far better than predicting stars does."),
+        ("Hybrid - final model", f"score = {best['hybrid_alpha']:.1f} × PureSVD + "
+         f"{1 - best['hybrid_alpha']:.1f} × content (each rescaled 0-1 per user).",
+         "Most accurate ranking and far less popularity-biased than PureSVD alone."),
+    ]
+    for name, line1, line2 in model_cards:
+        st.markdown(f"**{name}** — {line1} {line2}")
+    img_cols = st.columns(2)
+    for col, fname, caption in [(img_cols[0], "05_puresvd_k.png", "Choosing k for PureSVD (validation set)"),
+                                (img_cols[1], "05_hybrid_alpha.png", "Choosing the hybrid blend weight alpha")]:
+        p = img_path(fname)
+        if os.path.exists(p):
+            col.image(p, caption=caption)
+
+
+def sec_key_insight():
+    t = pd.read_csv(os.path.join(ROOT, "results", "test_results.csv")).set_index("Model")
+    re_df = pd.read_csv(os.path.join(ROOT, "results", "test_rating_errors.csv"), index_col=0)
+    worst_model = t["NDCG@10"].idxmin()
+    worst_ndcg = t.loc[worst_model, "NDCG@10"]
+    pct_liked = (df.rating >= LIKE_THRESHOLD).mean() * 100
+    st.markdown("**Predicting stars well is not the same as ranking well.**")
+    # The worst-NDCG model in test_results.csv ("SVD (Funk)") and the only rating-predicting
+    # model in test_rating_errors.csv ("Funk-SVD") are the same model under two file-specific
+    # labels - refer to it by one consistent name so the two numbers read as one claim.
+    if "Funk-SVD" in re_df.index and "funk" in worst_model.lower():
+        funk_rmse = re_df.loc["Funk-SVD", "RMSE"]
+        st.markdown(
+            f"**Funk-SVD** has the best rating-prediction RMSE ({funk_rmse:.3f}) of any model "
+            f"that predicts stars, yet the worst ranking score (NDCG@10 = {worst_ndcg:.4f}) among "
+            f"all models tested. {pct_liked:.1f}% of ratings are {LIKE_THRESHOLD} or "
+            f"{LIKE_THRESHOLD + 1} stars, so predicting the *right* star barely distinguishes "
+            f"recipes a user will actually choose.")
+    st.markdown("PureSVD fixes this by modelling *which* recipes users choose to rate (a 0/1 "
+               "signal) rather than *what rating* they would give - which is what ranking needs.")
+
+
+def sec_evaluation():
+    results_path = os.path.join(ROOT, "results", "test_results.csv")
+    t = pd.read_csv(results_path).set_index("Model")
+
+    def highlight_hybrid(row):
+        hl = row.name.startswith("Hybrid")
+        return ["background-color:#F7E3D3; font-weight:700;" if hl else "" for _ in row]
+
+    st.dataframe(t.style.format("{:.4f}").apply(highlight_hybrid, axis=1), width="stretch")
+    st.caption("Ranking metrics @10: higher is better. Coverage/Novelty/Diversity: higher = "
+              "wider, less obvious lists. Avg popularity (ARP): lower = less popularity bias.")
+
+    errors_path = os.path.join(ROOT, "results", "test_rating_errors.csv")
+    if os.path.exists(errors_path):
+        re_df = pd.read_csv(errors_path, index_col=0)
+        st.markdown("**Rating prediction (lower is better)**")
+        st.dataframe(re_df.style.format("{:.4f}"), width="stretch")
+
+    img_cols = st.columns(2)
+    for col, fname, caption in [(img_cols[0], "06_ranking_metrics.png", "Ranking metrics by model"),
+                                (img_cols[1], "06_beyond_accuracy.png", "Coverage, novelty and diversity")]:
+        p = img_path(fname)
+        if os.path.exists(p):
+            col.image(p, caption=caption)
+    img_cols2 = st.columns(2)
+    for col, fname, caption in [(img_cols2[0], "06_tradeoff.png", "Accuracy vs coverage trade-off"),
+                                (img_cols2[1], "06_by_activity.png", "Results by user activity level")]:
+        p = img_path(fname)
+        if os.path.exists(p):
+            col.image(p, caption=caption)
+
+    boot_path = os.path.join(ROOT, "results", "bootstrap_ndcg.csv")
+    if os.path.exists(boot_path):
+        b = pd.read_csv(boot_path)
+        hyb = b[b["model"].str.startswith("Hybrid")].iloc[0]
+        pop_ndcg = t.loc[[i for i in t.index if i.startswith("Popularity")][0], "NDCG@10"]
+        hyb_ndcg = t.loc[[i for i in t.index if i.startswith("Hybrid")][0], "NDCG@10"]
+        pct_gain = (hyb_ndcg / pop_ndcg - 1) * 100
+        ci_lo, ci_hi = hyb["95% CI low"], hyb["95% CI high"]
+        win_share = hyb["share of resamples model wins"] * 100
+        st.markdown(
+            f"A paired bootstrap over users gives a 95% CI for the hybrid's NDCG@10 gain "
+            f"over popularity of **[{ci_lo:+.4f}, {ci_hi:+.4f}]**, winning in "
+            f"**{win_share:.1f}%** of 1,000 resamples.")
+        st.markdown(f"**Takeaway:** the hybrid improves NDCG@10 over the popularity baseline "
+                   f"by **{pct_gain:.1f}%**, a small but statistically reliable gain, while "
+                   f"recommending a far wider and less popularity-biased slice of the catalogue.")
+
+
+def sec_user_lookup():
+    all_users = EXAMPLE_USERS + [u for u in USER_COUNTS.index if u not in EXAMPLE_USERS]
+    ruser = st.selectbox("Pick a user", all_users, key="research_user",
+                         format_func=lambda u: f"User {u}  ·  {USER_COUNTS[u]} ratings")
+    hist = df[df.user_id == ruser].sort_values("date", ascending=False)
+    rcol1, rcol2 = st.columns([1, 1])
+    with rcol1:
+        st.markdown("**Recent history**")
+        show = hist.head(5).assign(recipe=lambda d: d.recipe_id.map(lambda r: display_name(name_of.get(r, "Unknown"))))[["recipe", "rating"]]
+        st.dataframe(show, hide_index=True, width="stretch")
+        prof = cb.profiles[cb.user_index[ruser]].toarray().ravel()
+        top_feats = [cb.vocab[t].split("_", 1)[1].replace("_", " ") for t in np.argsort(-prof)[:6]]
+        st.markdown("**Taste profile**")
+        st.markdown(" ".join(pill(t) for t in top_feats), unsafe_allow_html=True)
+    with rcol2:
+        st.markdown("**Hybrid Top-10**")
+        hy = models["Hybrid (final model)"]
+        ids, _ = hy.recommend(ruser, k=10)
+        for i, rid in enumerate(ids, 1):
+            reason = fix_reason_names(because_you_liked(cb, rec, ruser, rid))
+            st.markdown(f"{i}. {display_name(name_of.get(rid, 'Unknown'))} — *{reason}*")
+
+
+def sec_responsible():
+    t = pd.read_csv(os.path.join(ROOT, "results", "test_results.csv")).set_index("Model")
+    pop_arp = t.loc[[i for i in t.index if i.startswith("Popularity")][0], "Avg popularity (ARP)"]
+    hyb_arp = t.loc[[i for i in t.index if i.startswith("Hybrid")][0], "Avg popularity (ARP)"]
+    arp_cut = (1 - hyb_arp / pop_arp) * 100
+    nut_free_pct = diet_mask(rec, exclude_ingredients=["nut"]).mean() * 100
+    cards = [
+        ("Popularity bias", f"The hybrid cuts average recommendation popularity (ARP) by "
+         f"{arp_cut:.0f}% versus the popularity baseline, spreading exposure across far more "
+         f"of the catalogue instead of always pushing the same best-sellers."),
+        ("Allergies & diet filters", f"Excluding ingredients containing 'nut' still leaves "
+         f"{nut_free_pct:.1f}% of recipes available. Ingredient-text filters are a safety net, "
+         f"not a guarantee: hidden allergens (e.g. in a sauce or stock) may not be listed."),
+        ("Cold start", "A brand-new user has no ratings, so collaborative models (PureSVD, "
+         "Hybrid) cannot rank for them. This app falls back to a content profile built from "
+         "a few ingredients/styles they pick, blended with popularity."),
+        ("Explainability & privacy", "Every recommendation ships with a plain-language reason "
+         "('Because you liked...') built from shared ingredients/tags. Only an internal "
+         "numeric user ID and star ratings are used - no names, free text or external data."),
+    ]
+    cols = st.columns(2)
+    for i, (title, body) in enumerate(cards):
+        with cols[i % 2]:
+            with st.container(border=True):
+                st.markdown(f"**{title}**")
+                st.caption(body)
+
+
+def sec_limitations():
+    st.markdown("**Limitations**")
+    st.markdown(
+        "- Offline test only - no live user feedback on these exact recommendations yet\n"
+        "- Selection bias - we only observe recipes users chose to rate, never the ones they ignored\n"
+        "- Heavy filtering - the 10-core filter and allergy/diet filters both shrink the usable catalogue\n"
+        "- Positive rating skew - almost all ratings are 4-5 stars, which compresses what 'relevant' means\n"
+        "- Old, North American data - Food.com skews toward a specific cuisine, era and audience")
+    st.markdown("**Next steps**")
+    st.markdown(
+        "- A diversity re-ranker on top of the hybrid score, to reduce redundancy within a list\n"
+        "- Time-weighted tastes, so recent ratings matter more than old ones\n"
+        "- Ingredient synonym merging (e.g. via the dataset's ingredient map) to sharpen content features\n"
+        "- Local Kenyan recipes, so the catalogue better reflects this audience\n"
+        "- A live A/B test, since offline ranking metrics are only a proxy for real user satisfaction")
+
+
+def sec_source():
+    st.markdown(
+        "- **Dataset:** [Food.com Recipes and Interactions on Kaggle]"
+        "(https://www.kaggle.com/datasets/shuyangli94/food-com-recipes-and-user-interactions)\n"
+        "- **Author:** Ilham Mohamed (670152)\n"
+        "- **Course:** DSA 4060XA\n"
+        "- **GitHub:** [DSA4060XA-Recommender-Project]"
+        "(https://github.com/Ilham-sy/DSA4060XA-Recommender-Project)")
+    st.markdown("**References**")
+    st.markdown(
+        "- P. Cremonesi, Y. Koren, R. Turrin, *Performance of Recommender Algorithms on "
+        "Top-N Recommendation Tasks*, RecSys 2010 (PureSVD)\n"
+        "- Y. Koren, R. Bell, C. Volinsky, *Matrix Factorization Techniques for Recommender "
+        "Systems*, IEEE Computer 2009\n"
+        "- N. Hug, *Surprise: A Python library for recommender systems*, JOSS 2020 (Funk-SVD)\n"
+        "- B. P. Majumder, S. Li, J. Ni, J. McAuley, *Generating Personalized Recipes from "
+        "Historical User Preferences*, EMNLP 2019 (dataset collection)")
+
+
+SECTIONS = [
+    ("01", "Overview & Data", sec_overview),
+    ("02", "Preparation", sec_preparation),
+    ("03", "Exploratory Analysis", sec_eda),
+    ("04", "Models", sec_models),
+    ("05", "Key Insight", sec_key_insight),
+    ("06", "Evaluation", sec_evaluation),
+    ("07", "User Lookup", sec_user_lookup),
+    ("08", "Responsible Recommendation", sec_responsible),
+    ("09", "Limitations & Next Steps", sec_limitations),
+    ("10", "Source", sec_source),
+]
+
+
+def render_contents():
+    st.markdown('<div class="mm-contents-label">CONTENTS</div>', unsafe_allow_html=True)
+    for i, (num, title, _) in enumerate(SECTIONS):
+        active = i == st.session_state.research_section
+        bg = "#F7E3D3" if active else "transparent"
+        bar = "#2A1F1A" if active else "transparent"
+        name_color = "#2A1F1A" if active else "#8A7A70"
+        name_weight = "700" if active else "500"
+        num_color = "#B4471B" if active else "#8A7A70"
+        st.markdown(f"""
+        <style>
+        .st-key-contents_row_{i} {{ background: {bg}; border-left: 3px solid {bar};
+            border-radius: 8px; padding: 0.15rem 0 0.15rem 0.3rem; margin-bottom: 0.3rem; }}
+        .st-key-contents_row_{i} button {{ background: transparent !important; border: none !important;
+            box-shadow: none !important; padding: 0.35rem 0.3rem !important; }}
+        .st-key-contents_row_{i} button p {{ color: {name_color} !important;
+            font-weight: {name_weight} !important; text-align: left !important;
+            white-space: normal !important; }}
+        </style>
+        """, unsafe_allow_html=True)
+        with st.container(key=f"contents_row_{i}"):
+            cols = st.columns([1, 6], gap="small")
+            cols[0].markdown(
+                f'<div style="font-family:\'JetBrains Mono\', monospace; font-weight:700; '
+                f'color:{num_color}; padding-top:0.45rem;">{num}</div>', unsafe_allow_html=True)
+            if cols[1].button(title, key=f"contents_{i}", type="tertiary", width="stretch"):
+                st.session_state.research_section = i
+                st.rerun()
+
+
+def page_research():
+    idx = st.session_state.research_section
+
+    if idx == 0:
+        st.markdown("# Recommender report")
+        st.markdown('<p style="color:#6B7280; margin-top:-0.5rem;">Offline evaluation of popularity, '
+                    'TF-IDF content, Funk-SVD, PureSVD and hybrid recipe ranking on Food.com ratings.</p>',
+                    unsafe_allow_html=True)
+
+        n_ratings, n_users, n_recipes = len(df), df.user_id.nunique(), len(rec)
+        pct_liked = (df.rating >= LIKE_THRESHOLD).mean() * 100
+        sp = sparsity(df) * 100
+        stat_cols = st.columns(4)
+        stats = [
+            (f"{n_ratings:,}", "Ratings", "from 1.13M raw, after cleaning"),
+            (f"{n_users:,}", "Users", "each rated at least 10 recipes"),
+            (f"{n_recipes:,}", "Recipes", "each rated at least 10 times"),
+            (f"{sp:.2f}%", "Matrix sparsity", f"{pct_liked:.1f}% of ratings are 4-5 stars"),
+        ]
+        for col, (num, label, note) in zip(stat_cols, stats):
+            with col:
+                st.markdown(f'<div class="mm-stat-num">{num}</div>'
+                            f'<div class="mm-stat-label">{label}</div>'
+                            f'<div class="mm-stat-note">{note}</div>', unsafe_allow_html=True)
+        st.markdown("---")
+
+    left, right = st.columns([1, 3])
+    with left:
+        render_contents()
+
+    with right:
+        num, title, render_fn = SECTIONS[idx]
+        st.markdown(f'<span class="mm-section-num" style="font-size:1.1rem;">{num}</span>'
+                   f'<span class="mm-section-title" style="font-size:2rem;">{title}</span>',
+                   unsafe_allow_html=True)
+        st.markdown('<hr style="border:none; border-top:1px solid #E8DFD3; margin:12px 0 16px 0;">',
+                   unsafe_allow_html=True)
+        render_fn()
+        st.markdown("---")
+        st.progress((idx + 1) / len(SECTIONS))
+        st.caption(f"{idx + 1} / {len(SECTIONS)}")
+        nav_cols = st.columns([1, 1, 1, 1])
+        with nav_cols[0]:
+            if idx > 0 and st.button("← Previous", key="pres_prev", width="stretch"):
+                st.session_state.research_section -= 1
+                st.rerun()
+        if idx == len(SECTIONS) - 1:
+            with nav_cols[2]:
+                if st.button("Demo: existing user →", key="pres_demo_existing",
+                             type="primary", width="stretch"):
+                    st.session_state.user_mode = "existing"
+                    st.session_state.page = "profile"
+                    st.rerun()
+            with nav_cols[3]:
+                if st.button("Demo: new user →", key="pres_demo_new",
+                             type="primary", width="stretch"):
+                    st.session_state.user_mode = "new"
+                    st.session_state.page = "profile"
+                    st.rerun()
+        else:
+            with nav_cols[3]:
+                if st.button("Next →", key="pres_next", type="primary", width="stretch"):
+                    st.session_state.research_section += 1
+                    st.rerun()
+
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+render_topnav()
+PAGES = {"research": page_research, "profile": page_profile, "foryou": page_foryou,
+         "explore": page_explore, "saved": page_saved}
+PAGES[st.session_state.page]()
