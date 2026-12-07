@@ -336,4 +336,4 @@ py -m pytest tests/test_app.py -v
 - **PureSVD:** P. Cremonesi, Y. Koren, R. Turrin, *Performance of Recommender Algorithms on Top-N Recommendation Tasks*, RecSys 2010.
 - **Matrix factorization:** Y. Koren, R. Bell, C. Volinsky, *Matrix Factorization Techniques for Recommender Systems*, IEEE Computer 2009.
 - Libraries: pandas, NumPy, SciPy, scikit-learn, matplotlib, Streamlit, Playwright, pytest.
-- I used AI assistance (Claude, Anthropic) for code and documentation support throughout this project. I reviewed everything it helped produce myself, and I can explain every design choice, result and interpretation in this repository.
+- I used AI assistance (Claude, Anthropic) for code support throughout this project. I reviewed and edited the code and comments to ensure they met my standards and accurately reflected my intentions.
