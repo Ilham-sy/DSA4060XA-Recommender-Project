@@ -14,8 +14,6 @@ Home cooks on a recipe site like Food.com face hundreds of thousands of recipes,
 
 ## 2. Screenshots of the app
 
-*(Images are plain embedded pictures below, not links.)*
-
 ![Research - Overview](images/app/01_research_overview.png)
 
 #### Research - Overview
