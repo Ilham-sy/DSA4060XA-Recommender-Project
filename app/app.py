@@ -8,8 +8,12 @@ Pages (see the top navigation bar):
   Research        - the offline evaluation report, read straight from results/ and images/
   Profile         - pick a demo user or build a cold-start taste profile
   For you         - Top-N recommendations for the chosen profile (existing user or cold start)
+  Meal plan       - a rule-based layer on top of the recommender's rankings (breakfast/lunch/
+                    dinner/dessert slots, a shopping list), built from the same rankings as For you
   Explore recipes - search + filter the catalogue, view a recipe and similar ones
   Saved           - recipes saved with the heart button
+Any card's "View" button opens the same full recipe page (ingredients checklist, numbered
+method, nutrition table, "You might also like").
 """
 import html
 import inspect
@@ -28,14 +32,18 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 from recommender import (ContentBasedRecommender, GENERIC_TAGS, HybridRecommender,  # noqa: E402
                          LIKE_THRESHOLD, PopularityRecommender, PureSVDRecommender,
                          because_you_liked, build_tfidf, clean_data, diet_mask, load_clean,
-                         sparsity, temporal_split)
+                         parse_list, sparsity, temporal_split)
 
 st.set_page_config(page_title="MealMatch", page_icon="🍲", layout="wide")
 
 DIET_OPTS = ["vegetarian", "vegan", "gluten-free", "low-carb", "low-fat", "healthy", "kosher"]
 NAV_ITEMS = [("research", "Research"), ("profile", "Profile"), ("foryou", "For you"),
-             ("explore", "Explore recipes"), ("saved", "Saved")]
+             ("mealplan", "Meal plan"), ("explore", "Explore recipes"), ("saved", "Saved")]
 EXTRA_SKIP_TAGS = {"for-1-or-2", "for-large-groups", "north-american", "american"}
+MEAL_TAGS = {"Breakfast": {"breakfast"}, "Lunch": {"lunch", "salads", "soups-stews"},
+             "Dinner": {"main-dish"}, "Dessert": {"desserts"}}
+PROTEIN_TAGS = {"chicken": {"chicken"}, "beef": {"beef"}, "pork": {"pork"},
+                "fish/seafood": {"seafood", "fish"}}
 
 
 # ---------------------------------------------------------------------------
@@ -56,10 +64,18 @@ def load_everything():
     hy = HybridRecommender(ps, cb, best["hybrid_alpha"])
     models = {"Hybrid (final model)": hy, f"PureSVD (k={best['puresvd_k']})": ps,
               "Content-based": cb, "Popularity (baseline)": pop}
-    return df, rec, models, cb, best
+
+    details_path = os.path.join(ROOT, "data", "cleaned", "recipe_details.csv")
+    steps_of, desc_of = {}, {}
+    if os.path.exists(details_path):
+        det = pd.read_csv(details_path)
+        det["steps"] = det["steps"].apply(parse_list)
+        steps_of = det.set_index("recipe_id")["steps"].to_dict()
+        desc_of = det.set_index("recipe_id")["description"].fillna("").to_dict()
+    return df, rec, models, cb, best, steps_of, desc_of
 
 
-df, rec, models, cb, best = load_everything()
+df, rec, models, cb, best, steps_of, desc_of = load_everything()
 name_of = rec.set_index("recipe_id")["name"]
 rec_idx = rec.set_index("recipe_id")
 pop_model = models["Popularity (baseline)"]
@@ -83,8 +99,9 @@ def example_users():
 EXAMPLE_USERS, USER_COUNTS = example_users()
 
 for _k, _v in {"page": "research", "saved": set(), "user_mode": "existing",
-               "current_user": EXAMPLE_USERS[0], "viewing_recipe": None,
-               "research_section": 0}.items():
+               "current_user": EXAMPLE_USERS[0], "viewing_recipe": None, "viewing_reason": None,
+               "research_section": 0, "meal_plan": None, "show_shopping": False,
+               "cold_ings": ["chicken", "garlic", "lemon"], "cold_tags": ["healthy"]}.items():
     if _k not in st.session_state:
         st.session_state[_k] = _v
 
@@ -122,12 +139,16 @@ button, input, textarea, select, [data-testid="stMarkdownContainer"] {
 .st-key-topnav [data-testid="stBaseButton-tertiary"] p,
 .st-key-topnav [data-testid="stBaseButton-secondary"] p {
     color: #F0DED0 !important; font-weight: 500 !important; text-decoration: none !important;
+    font-size: 0.92rem !important;
 }
 .mm-brand { display: flex; align-items: center; gap: 0.55rem; padding: 0.4rem 0 0.6rem 0; }
 .mm-logo { background: #FFFFFF; color: #B4471B; font-weight: 700; border-radius: 9px;
-    width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center;
-    font-size: 1.05rem; }
-.mm-brand-text { color: #FFFFFF; font-weight: 700; font-size: 1.2rem; letter-spacing: 0.01em; }
+    width: 34px; height: 34px; display: inline-flex; align-items: center; justify-content: center;
+    font-size: 1.15rem; flex-shrink: 0; }
+.mm-brand-text { color: #FFFFFF; font-weight: 700; font-size: 1.2rem; letter-spacing: 0.01em;
+    line-height: 1.2; }
+.mm-brand-sub { color: #F0DED0; font-weight: 500; font-size: 0.72rem; line-height: 1.2;
+    opacity: 0.9; }
 
 /* ---- Cards ---- */
 [data-testid="stVerticalBlockBorderWrapper"] { border-radius: 16px !important;
@@ -142,14 +163,18 @@ button, input, textarea, select, [data-testid="stMarkdownContainer"] {
     padding: 0.14rem 0.6rem; margin: 0.12rem 0.25rem 0.12rem 0; font-size: 0.76rem; font-weight: 500; }
 .mm-nutrition { color: #6B7280; font-size: 0.8rem; margin-bottom: 0.4rem; }
 .mm-reason { background: #F2EAE0; border: 1px solid #E3D2BD; color: #B4471B; border-radius: 10px;
-    padding: 0.45rem 0.7rem; font-size: 0.83rem; margin-bottom: 0.5rem; }
+    padding: 0.45rem 0.7rem; font-size: 0.83rem; margin: 0.6rem 0; }
+
+/* ---- Full recipe page ---- */
+.mm-steps { padding-left: 1.4rem; margin: 0; }
+.mm-steps li { font-size: 18px; line-height: 1.6; margin-bottom: 0.85rem; color: #2A1F1A; }
 
 /* ---- Research page ---- */
 .mm-section-num { font-family: 'JetBrains Mono', monospace; color: #8A5A2E; font-weight: 700;
     font-size: 0.95rem; }
 .mm-section-title { font-size: 1.35rem; font-weight: 700; color: #2A1F1A; margin-left: 0.5rem; }
-.mm-stat-num { font-size: 2.9rem; font-weight: 700; color: #B4471B; line-height: 1.15;
-    white-space: nowrap; }
+.mm-stat-num { font-size: clamp(1.5rem, 2.3vw, 2.3rem); font-weight: 700; color: #B4471B;
+    line-height: 1.15; white-space: nowrap; }
 .mm-stat-label { font-weight: 700; color: #2A1F1A; font-size: 0.95rem; }
 .mm-stat-note { color: #6B7280; font-size: 0.78rem; }
 .mm-contents-label { color: #6B7280; font-size: 0.72rem; font-weight: 700;
@@ -184,6 +209,12 @@ def display_name(name):
     return APOSTROPHE_S.sub(r"\1's", str(name).title())
 
 
+def ing_display(ing):
+    """Capitalise an ingredient name for display (checklist / shopping list)."""
+    ing = str(ing).strip()
+    return ing[:1].upper() + ing[1:] if ing else ing
+
+
 def fix_reason_names(reason):
     """Apply display_name() to any 'quoted recipe name' inside a reason string,
     without needing to change because_you_liked() itself."""
@@ -214,6 +245,20 @@ def nutrition_line(r):
             f"&middot; Sugar {int(round(r['sugar_pdv']))}% DV &middot; Fat {int(round(r['total_fat_pdv']))}% DV")
 
 
+def nutrition_rows(r):
+    """Full per-serving nutrition table. Calories is Food.com's raw kcal value
+    (not a %DV figure); every other nutrient is already a % of Daily Value."""
+    return [
+        ("Calories", f"{int(round(r['calories']))} kcal"),
+        ("Total fat", f"{int(round(r['total_fat_pdv']))}% DV"),
+        ("Sugar", f"{int(round(r['sugar_pdv']))}% DV"),
+        ("Sodium", f"{int(round(r['sodium_pdv']))}% DV"),
+        ("Protein", f"{int(round(r['protein_pdv']))}% DV"),
+        ("Saturated fat", f"{int(round(r['sat_fat_pdv']))}% DV"),
+        ("Carbohydrates", f"{int(round(r['carbs_pdv']))}% DV"),
+    ]
+
+
 def pill(text):
     return f'<span class="mm-pill">{html.escape(text)}</span>'
 
@@ -235,30 +280,43 @@ def recipe_card(rid, context, rank=None, reason=None, show_view=False, compact=F
     with st.container(border=True):
         st.markdown(card_html(r, rank, reason), unsafe_allow_html=True)
         if compact:
+            if st.button("View", key=f"view_{context}_{rid}", width="stretch"):
+                st.session_state.viewing_recipe = rid
+                st.session_state.viewing_reason = reason
+                st.rerun()
             return
-        with st.expander("Ingredients", key=f"ing_{context}_{rid}"):
-            st.write(", ".join(r["ingredients"]))
         saved = rid in st.session_state.saved
         label = "✕ Remove" if saved else "♡ Save"
         cols = st.columns(2) if show_view else st.columns(1)
         if cols[0].button(label, key=f"save_{context}_{rid}", width="stretch"):
-            if saved:
-                st.session_state.saved.discard(rid)
-            else:
-                st.session_state.saved.add(rid)
+            st.session_state.saved.symmetric_difference_update({rid})
             st.rerun()
         if show_view:
             if cols[1].button("View", key=f"view_{context}_{rid}", width="stretch"):
                 st.session_state.viewing_recipe = rid
+                st.session_state.viewing_reason = reason
                 st.rerun()
+
+
+def compact_similar_card(rid):
+    r = rec_idx.loc[rid]
+    with st.container(border=True):
+        st.markdown(f"{emoji_for(r['tags'])} **{html.escape(display_name(r['name']))}**", unsafe_allow_html=False)
+        st.caption(f"⏱ {int(r['minutes'])} min")
+        if st.button("View", key=f"simview_{rid}", width="stretch"):
+            st.session_state.viewing_recipe = rid
+            st.session_state.viewing_reason = None
+            st.rerun()
 
 
 def render_topnav():
     with st.container(key="topnav"):
-        left, right = st.columns([2, 5])
+        left, right = st.columns([2.3, 6])
         with left:
             st.markdown('<div class="mm-brand"><span class="mm-logo">M</span>'
-                        '<span class="mm-brand-text">MealMatch</span></div>', unsafe_allow_html=True)
+                        '<div><div class="mm-brand-text">MealMatch</div>'
+                        '<div class="mm-brand-sub">Meal &amp; Recipe Recommender</div></div></div>',
+                        unsafe_allow_html=True)
         with right:
             cols = st.columns(len(NAV_ITEMS))
             for col, (key, label) in zip(cols, NAV_ITEMS):
@@ -334,6 +392,98 @@ def compute_recommendations(k, mask=None, model_name=None):
         return out
 
 
+def ranked_pool(mask, model_name=None, limit=400):
+    """A long, ranked list of candidate recipe ids (best first) respecting the
+    current profile and filters - used by the meal planner, which needs many
+    more candidates than the 5-10 shown on For You."""
+    if mask is None:
+        mask = np.ones(len(rec), dtype=bool)
+    if st.session_state.user_mode == "new":
+        picks_i = st.session_state.get("cold_ings", [])
+        picks_t = st.session_state.get("cold_tags", [])
+        if not picks_i and not picks_t:
+            return []
+        p = cb.profile_from_text(picks_i, picks_t)
+        sim = np.asarray(cb.X @ p).ravel()
+        pop_s = pop_model.pop_score
+        w_pop = 0.2
+        score = (1 - w_pop) * sim / (sim.max() + 1e-9) + w_pop * pop_s / pop_s.max()
+        score[~mask] = -np.inf
+        order = np.argsort(-score)[:limit]
+        return [int(rec["recipe_id"].iloc[i]) for i in order if score[i] > -np.inf]
+    else:
+        user = st.session_state.current_user
+        model = models[model_name or "Hybrid (final model)"]
+        limit = min(limit, mask.sum())
+        if limit <= 0:
+            return []
+        ids, _ = model.recommend(user, k=limit, allowed_mask=mask)
+        return [int(i) for i in ids]
+
+
+def recipe_protein(rid):
+    tags = set(rec_idx.loc[rid, "tags"])
+    for name, tagset in PROTEIN_TAGS.items():
+        if tags & tagset:
+            return name
+    return None
+
+
+def build_meal_plan(pool, n_days, meals):
+    """Assign the highest-ranked unused recipe to each day/meal slot, preferring
+    a recipe with the meal's tag and (within a day) a different main protein."""
+    used = set()
+    plan = {}
+    for day in range(n_days):
+        day_plan = {}
+        day_proteins = set()
+        for meal in meals:
+            wanted = MEAL_TAGS.get(meal, set())
+            pick = None
+            for rid in pool:
+                if rid in used:
+                    continue
+                tags = set(rec_idx.loc[rid, "tags"])
+                if wanted and not (tags & wanted):
+                    continue
+                prot = recipe_protein(rid)
+                if prot and prot in day_proteins:
+                    continue
+                pick = rid
+                break
+            if pick is None:
+                for rid in pool:
+                    if rid in used:
+                        continue
+                    tags = set(rec_idx.loc[rid, "tags"])
+                    if wanted and tags & wanted:
+                        pick = rid
+                        break
+            if pick is None:
+                pick = next((rid for rid in pool if rid not in used), None)
+            if pick is not None:
+                used.add(pick)
+                prot = recipe_protein(pick)
+                if prot:
+                    day_proteins.add(prot)
+                day_plan[meal] = pick
+        plan[day] = day_plan
+    return plan
+
+
+def swap_meal(day, meal):
+    plan = st.session_state.meal_plan
+    pool = st.session_state.get("meal_plan_pool", [])
+    used = {rid for d in plan.values() for rid in d.values() if rid}
+    wanted = MEAL_TAGS.get(meal, set())
+    candidate = next((rid for rid in pool if rid not in used
+                      and (set(rec_idx.loc[rid, "tags"]) & wanted)), None)
+    if candidate is None:
+        candidate = next((rid for rid in pool if rid not in used), None)
+    if candidate is not None:
+        plan[day][meal] = candidate
+
+
 def profile_summary():
     if st.session_state.user_mode == "new":
         i = ", ".join(st.session_state.get("cold_ings", [])) or "no ingredients picked"
@@ -344,42 +494,75 @@ def profile_summary():
 
 
 # ---------------------------------------------------------------------------
-# Explore recipes
+# Full recipe page (opened by "View" on any card, anywhere)
 # ---------------------------------------------------------------------------
-def render_recipe_detail(rid):
-    if st.button("← Back to results", key="back_explore"):
-        st.session_state.viewing_recipe = None
-        st.rerun()
+def render_full_recipe_page(rid):
     r = rec_idx.loc[rid]
-    with st.container(border=True):
-        st.markdown(card_html(r), unsafe_allow_html=True)
-        st.markdown(f"**Ingredients:** {html.escape(', '.join(r['ingredients']))}")
-        if r["description"]:
-            st.caption(r["description"])
-        saved = rid in st.session_state.saved
-        label = "✕ Remove from saved" if saved else "♡ Save recipe"
-        if st.button(label, key=f"save_detail_{rid}"):
-            st.session_state.saved.symmetric_difference_update({rid})
-            st.rerun()
+    reason = st.session_state.get("viewing_reason")
 
-    st.markdown("### Similar recipes")
+    if st.button("← Back", key="recipe_back_top"):
+        st.session_state.viewing_recipe = None
+        st.session_state.viewing_reason = None
+        st.rerun()
+
+    emoji = emoji_for(r["tags"])
+    st.markdown(f"# {emoji} {display_name(r['name'])}")
+    desc = desc_of.get(rid) or r["description"]
+    if isinstance(desc, str) and desc.strip():
+        st.markdown(desc)
+
+    pills = [pill(f"⏱ {int(r['minutes'])} min"), pill(f"🧂 {int(r['n_ingredients'])} ingredients"),
+             pill(f"📋 {int(r['n_steps'])} steps")] + [pill(t) for t in meaningful_tags(r["tags"])]
+    st.markdown(f'<div class="mm-pills">{"".join(pills)}</div>', unsafe_allow_html=True)
+
+    if reason:
+        st.markdown(f'<div class="mm-reason">💡 {html.escape(fix_reason_names(reason))}</div>',
+                   unsafe_allow_html=True)
+
+    saved = rid in st.session_state.saved
+    label = "✕ Remove from saved" if saved else "♡ Save"
+    if st.button(label, key=f"full_save_{rid}"):
+        st.session_state.saved.symmetric_difference_update({rid})
+        st.rerun()
+
+    st.markdown("---")
+    left, right = st.columns([1, 1])
+    with left:
+        st.markdown("#### Ingredients")
+        for i, ing in enumerate(r["ingredients"]):
+            st.checkbox(ing_display(ing), key=f"ingchk_{rid}_{i}")
+    with right:
+        st.markdown("#### Nutrition per serving")
+        nut_df = pd.DataFrame(nutrition_rows(r), columns=["Nutrient", "Value"])
+        st.dataframe(nut_df, hide_index=True, width="stretch")
+        st.caption("Values except calories are % of a recommended Daily Value (% DV).")
+
+    st.markdown("#### Method")
+    steps = steps_of.get(rid)
+    if steps:
+        html_steps = "".join(f"<li>{html.escape(str(s))}</li>" for s in steps)
+        st.markdown(f'<ol class="mm-steps">{html_steps}</ol>', unsafe_allow_html=True)
+    else:
+        st.info("Cooking steps not available.")
+
+    st.markdown("---")
+    st.markdown("#### You might also like")
     i = cb.item_index[rid]
     sims = (cb.X[i] @ cb.X.T).toarray().ravel()
     sims[i] = -1
     top = np.argsort(-sims)[:5]
-    cols = st.columns(3)
+    cols = st.columns(5)
     for pos, idx in enumerate(top):
         sim_rid = cb.item_ids[idx]
-        with cols[pos % 3]:
-            recipe_card(sim_rid, context="similar", show_view=True)
+        with cols[pos]:
+            compact_similar_card(sim_rid)
 
 
+# ---------------------------------------------------------------------------
+# Explore recipes
+# ---------------------------------------------------------------------------
 def page_explore():
     mask, _, _ = filters_sidebar()
-    if st.session_state.viewing_recipe is not None:
-        render_recipe_detail(st.session_state.viewing_recipe)
-        return
-
     st.markdown("## Explore recipes")
     search = st.text_input("Search recipes", key="explore_search", placeholder="e.g. lasagna, chicken, pasta")
     pool = rec[mask].copy()
@@ -457,12 +640,21 @@ def page_profile():
                    "Collaborative models cannot help here - we blend content with popularity instead.")
         c1, c2 = st.columns(2)
         c1.multiselect("Ingredients you enjoy", COMMON_INGREDIENTS, default=["chicken", "garlic", "lemon"],
-                       key="cold_ings")
-        c2.multiselect("Styles you enjoy", COMMON_TAGS, default=["healthy"], key="cold_tags")
+                       key="cold_ings_widget")
+        c2.multiselect("Styles you enjoy", COMMON_TAGS, default=["healthy"], key="cold_tags_widget")
+        # Streamlit clears a widget's own session_state key once that widget stops
+        # being rendered (e.g. after navigating away from Profile), so the picks are
+        # mirrored into plain session_state keys that survive moving to another page.
+        st.session_state.cold_ings = st.session_state.cold_ings_widget
+        st.session_state.cold_tags = st.session_state.cold_tags_widget
 
     st.markdown("---")
-    if st.button("See my recommendations →", key="profile_see_recs", type="primary"):
+    fc1, fc2 = st.columns(2)
+    if fc1.button("See my recommendations →", key="profile_see_recs", type="primary", width="stretch"):
         st.session_state.page = "foryou"
+        st.rerun()
+    if fc2.button("Plan my meals →", key="profile_plan_meals", width="stretch"):
+        st.session_state.page = "mealplan"
         st.rerun()
 
     st.markdown("#### A taste of your recommendations")
@@ -484,10 +676,13 @@ def page_foryou():
     mask, model_name, k = filters_sidebar(show_k=True, show_model=is_existing)
     st.markdown("## For you")
 
-    top_row = st.columns([4, 1])
+    top_row = st.columns([3, 1, 1])
     top_row[0].caption(profile_summary())
-    if top_row[1].button("Change profile", key="foryou_change_profile"):
+    if top_row[1].button("Change profile", key="foryou_change_profile", width="stretch"):
         st.session_state.page = "profile"
+        st.rerun()
+    if top_row[2].button("Plan my meals →", key="foryou_plan_meals", width="stretch"):
+        st.session_state.page = "mealplan"
         st.rerun()
 
     if not is_existing:
@@ -505,7 +700,7 @@ def page_foryou():
         cols = st.columns(3)
         for i, (rid, reason) in enumerate(recs_list):
             with cols[i % 3]:
-                recipe_card(rid, context="foryou_new", rank=i + 1, reason=reason)
+                recipe_card(rid, context="foryou_new", rank=i + 1, reason=reason, show_view=True)
     else:
         st.caption(f"Top {k} using **{model_name}**")
         recs_list = compute_recommendations(k, mask, model_name)
@@ -515,7 +710,96 @@ def page_foryou():
         cols = st.columns(3)
         for i, (rid, reason) in enumerate(recs_list):
             with cols[i % 3]:
-                recipe_card(rid, context="foryou_existing", rank=i + 1, reason=reason)
+                recipe_card(rid, context="foryou_existing", rank=i + 1, reason=reason, show_view=True)
+
+
+# ---------------------------------------------------------------------------
+# Meal plan
+# ---------------------------------------------------------------------------
+def meal_slot_card(rid, day, meal):
+    r = rec_idx.loc[rid]
+    with st.container(border=True):
+        st.markdown(f"**{meal}**")
+        st.markdown(f"{emoji_for(r['tags'])} **{html.escape(display_name(r['name']))}**")
+        st.caption(f"⏱ {int(r['minutes'])} min &middot; {int(round(r['calories']))} kcal",
+                  unsafe_allow_html=True)
+        c1, c2 = st.columns(2)
+        if c1.button("View recipe", key=f"mp_view_{day}_{meal}", width="stretch"):
+            st.session_state.viewing_recipe = rid
+            st.session_state.viewing_reason = None
+            st.rerun()
+        if c2.button("🔄 Swap", key=f"mp_swap_{day}_{meal}", width="stretch"):
+            swap_meal(day, meal)
+            st.rerun()
+
+
+def page_mealplan():
+    is_existing = st.session_state.user_mode == "existing"
+    mask, model_name, _ = filters_sidebar(show_model=is_existing)
+    st.markdown("## Meal plan")
+    top_row = st.columns([3, 1])
+    top_row[0].caption(profile_summary())
+    if top_row[1].button("Change profile", key="mealplan_change_profile", width="stretch"):
+        st.session_state.page = "profile"
+        st.rerun()
+
+    if not is_existing and not (st.session_state.get("cold_ings") or st.session_state.get("cold_tags")):
+        st.warning("Pick some ingredients or styles on the **Profile** page first.")
+        return
+
+    c1, c2, c3 = st.columns([1.3, 1.3, 1])
+    days_label = c1.radio("Plan length", ["1 day", "7 days"], key="mp_days", horizontal=True)
+    dessert = c2.checkbox("Include dessert", key="mp_dessert")
+    build = c3.button("🍽️ Build my meal plan", key="mp_build", type="primary", width="stretch")
+
+    n_days = 1 if days_label == "1 day" else 7
+    meals = ["Breakfast", "Lunch", "Dinner"] + (["Dessert"] if dessert else [])
+
+    if build:
+        pool = ranked_pool(mask, model_name, limit=max(400, n_days * len(meals) * 8))
+        if len(pool) < len(meals):
+            st.error("Too few recipes pass the filters to build a plan. Relax them in the sidebar.")
+            return
+        st.session_state.meal_plan = build_meal_plan(pool, n_days, meals)
+        st.session_state.meal_plan_pool = pool
+        st.session_state.meal_plan_meals = meals
+        st.session_state.meal_plan_days = n_days
+        st.session_state.show_shopping = False
+
+    plan = st.session_state.get("meal_plan")
+    if not plan:
+        st.info("Choose a plan length and click **Build my meal plan**.")
+        return
+
+    plan_meals = st.session_state.meal_plan_meals
+    for day in range(st.session_state.meal_plan_days):
+        st.markdown(f"#### Day {day + 1}")
+        cols = st.columns(len(plan_meals))
+        day_cal, day_time = 0, 0
+        for mcol, meal in zip(cols, plan_meals):
+            rid = plan.get(day, {}).get(meal)
+            with mcol:
+                if rid is None:
+                    st.markdown(f"**{meal}**")
+                    st.caption("No match found")
+                    continue
+                r = rec_idx.loc[rid]
+                day_cal += r["calories"]
+                day_time += r["minutes"]
+                meal_slot_card(rid, day, meal)
+        st.caption(f"Day {day + 1} total: **{int(round(day_cal)):,} kcal** &middot; "
+                  f"**{int(day_time)} min** cooking", unsafe_allow_html=True)
+        st.markdown("---")
+
+    if st.button("🛒 Shopping list", key="mp_shopping_btn"):
+        st.session_state.show_shopping = True
+    if st.session_state.show_shopping:
+        all_rids = [rid for d in plan.values() for rid in d.values() if rid]
+        ings = sorted({ing_display(i) for rid in all_rids for i in rec_idx.loc[rid, "ingredients"]})
+        st.text_area("All ingredients for this plan (select all, copy)", "\n".join(ings),
+                    height=280, key="mp_shop_box")
+
+    st.caption("Calories use Food.com's per-serving values; this is not medical or dietary advice.")
 
 
 # ---------------------------------------------------------------------------
@@ -530,7 +814,7 @@ def page_saved():
     cols = st.columns(3)
     for i, rid in enumerate(sorted(st.session_state.saved)):
         with cols[i % 3]:
-            recipe_card(rid, context="saved")
+            recipe_card(rid, context="saved", show_view=True)
 
 
 # ---------------------------------------------------------------------------
@@ -541,6 +825,22 @@ def img_path(name):
 
 
 def sec_overview():
+    n_ratings, n_users, n_recipes = len(df), df.user_id.nunique(), len(rec)
+    pct_liked = (df.rating >= LIKE_THRESHOLD).mean() * 100
+    sp = sparsity(df) * 100
+    stat_cols = st.columns(4)
+    stats = [
+        (f"{n_ratings:,}", "Ratings", "from 1.13M raw, after cleaning"),
+        (f"{n_users:,}", "Users", "each rated at least 10 recipes"),
+        (f"{n_recipes:,}", "Recipes", "each rated at least 10 times"),
+        (f"{sp:.2f}%", "Matrix sparsity", f"{pct_liked:.1f}% of ratings are 4-5 stars"),
+    ]
+    for col, (num, label, note) in zip(stat_cols, stats):
+        with col:
+            st.markdown(f'<div class="mm-stat-num">{num}</div>'
+                        f'<div class="mm-stat-label">{label}</div>'
+                        f'<div class="mm-stat-note">{note}</div>', unsafe_allow_html=True)
+    st.markdown("---")
     st.markdown("**Goal:** for each Food.com user, recommend 10 recipes they have not tried "
                "yet and are likely to enjoy, using their past ratings and the recipes' "
                "ingredients and tags.")
@@ -617,6 +917,16 @@ def sec_models():
         p = img_path(fname)
         if os.path.exists(p):
             col.image(p, caption=caption)
+    st.markdown("---")
+    st.markdown(
+        "**A note on the Meal plan page:** the Meal plan tab in this app is a rule-based layer "
+        "I built on top of these same five models' rankings. For each day it slots in the "
+        "highest-ranked recipe that still matches a meal's tag (breakfast, lunch, main-dish, "
+        "dessert), skips recipes already used, and tries not to repeat the same main protein "
+        "twice in one day. It respects the same filters as For you, and it reuses the hybrid "
+        "ranking for an existing user or the cold-start ranking for a new one - it does not "
+        "retrain or change any of the five models evaluated in this report, it only reorders "
+        "and filters their existing output for a specific use case.")
 
 
 def sec_key_insight():
@@ -645,11 +955,13 @@ def sec_evaluation():
     results_path = os.path.join(ROOT, "results", "test_results.csv")
     t = pd.read_csv(results_path).set_index("Model")
 
-    def highlight_hybrid(row):
-        hl = row.name.startswith("Hybrid")
-        return ["background-color:#F7E3D3; font-weight:700;" if hl else "" for _ in row]
+    def highlight_hybrid(col):
+        hl = col.name.startswith("Hybrid")
+        return ["background-color:#F7E3D3; font-weight:700;" if hl else "" for _ in col]
 
-    st.dataframe(t.style.format("{:.4f}").apply(highlight_hybrid, axis=1), width="stretch")
+    # Transposed (metrics as rows, models as columns): with 5 models and 8 metrics
+    # this fits the available width without clipping the last column.
+    st.dataframe(t.T.style.format("{:.4f}").apply(highlight_hybrid, axis=0), width="stretch")
     st.caption("Ranking metrics @10: higher is better. Coverage/Novelty/Diversity: higher = "
               "wider, less obvious lists. Avg popularity (ARP): lower = less popularity bias.")
 
@@ -760,12 +1072,11 @@ def sec_limitations():
 
 def sec_source():
     st.markdown(
-        "- **Dataset:** [Food.com Recipes and Interactions on Kaggle]"
-        "(https://www.kaggle.com/datasets/shuyangli94/food-com-recipes-and-user-interactions)\n"
+        "- **Dataset:** Food.com Recipes and Interactions, by Shuyang Li, on Kaggle (2019) - "
+        "`kaggle.com/datasets/shuyangli94/food-com-recipes-and-user-interactions`\n"
         "- **Author:** Ilham Mohamed (670152)\n"
         "- **Course:** DSA 4060XA\n"
-        "- **GitHub:** [DSA4060XA-Recommender-Project]"
-        "(https://github.com/Ilham-sy/DSA4060XA-Recommender-Project)")
+        "- **Repository:** `github.com/Ilham-sy/DSA4060XA-Recommender-Project`")
     st.markdown("**References**")
     st.markdown(
         "- P. Cremonesi, Y. Koren, R. Turrin, *Performance of Recommender Algorithms on "
@@ -808,7 +1119,7 @@ def render_contents():
             box-shadow: none !important; padding: 0.35rem 0.3rem !important; }}
         .st-key-contents_row_{i} button p {{ color: {name_color} !important;
             font-weight: {name_weight} !important; text-align: left !important;
-            white-space: normal !important; }}
+            white-space: normal !important; text-decoration: none !important; }}
         </style>
         """, unsafe_allow_html=True)
         with st.container(key=f"contents_row_{i}"):
@@ -822,31 +1133,13 @@ def render_contents():
 
 
 def page_research():
+    st.markdown("# MealMatch Research")
+    st.markdown('<p style="color:#6B7280; margin-top:-0.5rem;">Offline evaluation of popularity, '
+                'TF-IDF content, Funk-SVD, PureSVD and hybrid recipe ranking on Food.com ratings.</p>',
+                unsafe_allow_html=True)
+    st.markdown("---")
+
     idx = st.session_state.research_section
-
-    if idx == 0:
-        st.markdown("# Recommender report")
-        st.markdown('<p style="color:#6B7280; margin-top:-0.5rem;">Offline evaluation of popularity, '
-                    'TF-IDF content, Funk-SVD, PureSVD and hybrid recipe ranking on Food.com ratings.</p>',
-                    unsafe_allow_html=True)
-
-        n_ratings, n_users, n_recipes = len(df), df.user_id.nunique(), len(rec)
-        pct_liked = (df.rating >= LIKE_THRESHOLD).mean() * 100
-        sp = sparsity(df) * 100
-        stat_cols = st.columns(4)
-        stats = [
-            (f"{n_ratings:,}", "Ratings", "from 1.13M raw, after cleaning"),
-            (f"{n_users:,}", "Users", "each rated at least 10 recipes"),
-            (f"{n_recipes:,}", "Recipes", "each rated at least 10 times"),
-            (f"{sp:.2f}%", "Matrix sparsity", f"{pct_liked:.1f}% of ratings are 4-5 stars"),
-        ]
-        for col, (num, label, note) in zip(stat_cols, stats):
-            with col:
-                st.markdown(f'<div class="mm-stat-num">{num}</div>'
-                            f'<div class="mm-stat-label">{label}</div>'
-                            f'<div class="mm-stat-note">{note}</div>', unsafe_allow_html=True)
-        st.markdown("---")
-
     left, right = st.columns([1, 3])
     with left:
         render_contents()
@@ -891,6 +1184,9 @@ def page_research():
 # Dispatch
 # ---------------------------------------------------------------------------
 render_topnav()
-PAGES = {"research": page_research, "profile": page_profile, "foryou": page_foryou,
-         "explore": page_explore, "saved": page_saved}
-PAGES[st.session_state.page]()
+if st.session_state.viewing_recipe is not None:
+    render_full_recipe_page(st.session_state.viewing_recipe)
+else:
+    PAGES = {"research": page_research, "profile": page_profile, "foryou": page_foryou,
+             "mealplan": page_mealplan, "explore": page_explore, "saved": page_saved}
+    PAGES[st.session_state.page]()
