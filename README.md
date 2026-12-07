@@ -17,34 +17,54 @@ Home cooks on a recipe site like Food.com face hundreds of thousands of recipes,
 *(Images are plain embedded pictures below, not links.)*
 
 ![Research - Overview](images/app/01_research_overview.png)
-Research page, section 1: the headline numbers (ratings, users, recipes, sparsity) and the project's goal.
+
+#### Research - Overview
+I built this page as my project report inside the app. It opens with the four headline numbers - ratings, users, recipes and how empty the rating matrix is - right under the project's goal and a table of the key terms I use throughout. A contents list on the left lets me jump to any of the other nine sections, from data preparation to limitations.
 
 ![Research - Evaluation](images/app/02_research_evaluation.png)
-Research page, Evaluation section: the final test-set comparison table and charts for all five models.
+
+#### Research - Evaluation
+This is where I compare all five models on the test set. The hybrid row is highlighted because it is my final model, and the table covers both ranking metrics (precision, recall, NDCG, hit rate) and "beyond-accuracy" ones like coverage, novelty and diversity. Underneath it there's a second table comparing rating-prediction error, which the viewer can see continues further down the page.
 
 ![Profile - existing user](images/app/03_profile_existing.png)
-Profile page in "Existing user" mode, showing a demo user's rating history and taste profile.
+
+#### Profile - Existing user
+Here I pick a real Food.com user to see what the system knows about them. The viewer can see their "Existing user" card selected, the chosen user's rating count, and a list of their most recently rated recipes with the star rating they gave each one; scrolling down from here reveals their taste profile of top ingredients and tags.
 
 ![Profile - new user](images/app/04_profile_new_user.png)
-Profile page in "I'm new here" mode, picking ingredients and styles for a cold-start taste profile.
+
+#### Profile - New user
+This page handles cold start. A new user with no ratings picks ingredients and styles they like - here chicken, garlic and lemon, and the "healthy" tag - and gets a first taste of recommendations straight away in the preview cards at the bottom, each one explaining which of the picks it matches.
 
 ![For you](images/app/05_for_you.png)
-The For you page: a Top-10 list with a plain-language reason for every recommendation.
+
+#### For you
+This is the heart of the recommender: ten recipes the user hasn't tried, each with a "Because you liked..." reason tying it back to something in their history. Filters for allergies, diets and cooking time are in the sidebar, along with a choice of which model to use and how many recipes to show.
 
 ![Recipe page](images/app/06_recipe_page.png)
-The full recipe page: ingredients checklist, numbered method, nutrition table and similar recipes.
+
+#### Recipe page
+Every recommendation opens into a full recipe page. The viewer can see the ingredient checklist and a nutrition-per-serving table side by side, with the numbered cooking method starting right underneath; scrolling further down shows similar recipes the user might also like.
 
 ![Meal plan - a week](images/app/07_meal_plan_week.png)
-The Meal plan page with a 7-day plan, one card per meal slot, and a daily calorie/time total.
+
+#### Meal plan (week)
+I added this so MealMatch recommends whole meals, not just single recipes. It plans breakfast, lunch and dinner from the user's own recommendations, one day at a time, and each meal card opens its recipe or swaps in another option with a single click.
 
 ![Shopping list](images/app/08_shopping_list.png)
-The Meal plan page's shopping list: every ingredient in the plan, de-duplicated and sorted.
+
+#### Shopping list
+The shopping list collects every ingredient in the plan into one list, so the user can shop for the whole week at once. This shot is scrolled down to the last two days of the plan, where the "Shopping list" button reveals the combined, de-duplicated list in a box the user can select and copy.
 
 ![Explore recipes - search](images/app/09_explore_search.png)
-The Explore recipes page, searching and filtering the catalogue.
+
+#### Explore recipes
+Here anyone can search the catalogue, for example "lasagna", and open any recipe. The sidebar filters still apply to the search, and each result card shows the same cooking time, ingredient count and nutrition summary as everywhere else in the app.
 
 ![Saved recipes](images/app/10_saved.png)
-The Saved page, showing recipes saved with the heart button.
+
+#### Saved
+Recipes the user hearts are kept here so they can come back to them. The viewer can see two recipes saved from earlier in this walkthrough, each with a button to remove it or open the full recipe again.
 
 ---
 
